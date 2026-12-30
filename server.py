@@ -5,7 +5,7 @@ r"""
   1. 客户端发送 JSON 配置: {"mode":"offline","is_speaking":true,...}
   2. 客户端发送二进制 PCM: 16kHz / 16bit / 单声道
   3. 客户端发送 JSON: {"is_speaking":false}
-  4. 服务端返回 JSON: {"text":"识别结果","is_final":true}
+  4. 服务端返回 JSON: {"text":"识别结果","tokens":[...],"timestamps":[...],"is_final":true,"req_id":"..."}
 
 启动:
   venv\Scripts\python.exe server.py --host 0.0.0.0 --port 10095 --language zh
@@ -120,21 +120,31 @@ class Recognizer:
         )
         LOG.info("模型加载完成，耗时 %.2fs | language=%s | threads=%d", time.time() - t0, language, threads)
 
-    def transcribe(self, pcm_bytes: bytes, log_prefix: str = "") -> str:
+    def transcribe(self, pcm_bytes: bytes, log_prefix: str = "") -> Tuple[str, list, list]:
         prefix = f"{log_prefix} " if log_prefix else ""
         if len(pcm_bytes) < MIN_AUDIO_SEC * SAMPLE_RATE * 2:
             LOG.info("%s音频过短（%.2fs），跳过识别", prefix, len(pcm_bytes) / 2 / SAMPLE_RATE)
-            return ""
+            return "", [], []
         samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
         rms = float(np.sqrt(np.mean(samples * samples)))
         dbfs = 20 * math.log10(max(rms, 1e-12))
         if dbfs < MIN_RMS_DBFS:
             LOG.info("%s音量过低（%.1f dBFS），跳过识别", prefix, dbfs)
-            return ""
+            return "", [], []
         stream = self.model.create_stream()
         stream.accept_waveform(SAMPLE_RATE, samples)
         self.model.decode_stream(stream)
-        return stream.result.text.strip()
+        result = stream.result
+        text = result.text.strip()
+        raw_tokens = list(getattr(result, "tokens", None) or [])
+        raw_timestamps = list(getattr(result, "timestamps", None) or [])
+        if len(raw_tokens) == len(raw_timestamps) and raw_tokens:
+            tokens = [str(tok) for tok in raw_tokens]
+            timestamps = [round(float(ts), 4) for ts in raw_timestamps]
+        else:
+            tokens = []
+            timestamps = []
+        return text, tokens, timestamps
 
 
 def save_wav(pcm_bytes: bytes, out_dir: Path, name: str) -> Path:
@@ -214,25 +224,36 @@ async def handler(ws, recognizer: Recognizer, args):
 
                 log_prefix = f"[ASR] [conn_id={conn_id}] [req_id={req_id}] [client={client_str}]"
                 try:
-                    text = await asyncio.to_thread(recognizer.transcribe, pcm, log_prefix)
+                    text, tokens, timestamps = await asyncio.to_thread(recognizer.transcribe, pcm, log_prefix)
                 except Exception as exc:  # noqa: BLE001
                     elapsed = time.time() - t0
                     LOG.exception("%s 识别失败: %s | 耗时=%.3fs", log_prefix, exc, elapsed)
-                    await ws.send(json.dumps({"text": "", "is_final": True, "req_id": req_id}))
+                    await ws.send(json.dumps({"text": "", "tokens": [], "timestamps": [], "is_final": True, "req_id": req_id}))
                     continue
 
                 elapsed = time.time() - t0
                 rtf = elapsed / audio_sec if audio_sec else 0
                 safe_text = sanitize_log_text(text)
                 LOG.info(
-                    "[ASR] [conn_id=%s] [req_id=%s] [client=%s] 识别完成 | 音频=%.2fs | 耗时=%.3fs | RTF=%.3f | 文本='%s'",
-                    conn_id, req_id, client_str, audio_sec, elapsed, rtf, safe_text or "(空)",
+                    "[ASR] [conn_id=%s] [req_id=%s] [client=%s] 识别完成 | 音频=%.2fs | 耗时=%.3fs | RTF=%.3f | tokens=%d | 文本='%s'",
+                    conn_id, req_id, client_str, audio_sec, elapsed, rtf, len(tokens), safe_text or "(空)",
                 )
 
                 if args.save_wav:
                     saved_path = save_wav(pcm, Path(args.save_dir), f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{req_id}")
                     LOG.info("[ASR] [conn_id=%s] [req_id=%s] [client=%s] 已保存音频: %s", conn_id, req_id, client_str, saved_path)
-                await ws.send(json.dumps({"text": text, "is_final": True, "req_id": req_id}, ensure_ascii=False))
+                await ws.send(
+                    json.dumps(
+                        {
+                            "text": text,
+                            "tokens": tokens,
+                            "timestamps": timestamps,
+                            "is_final": True,
+                            "req_id": req_id,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
                 continue
 
             LOG.info("[ASR] [conn_id=%s] [client=%s] 收到协议消息 [msg_type=%s] | 内容=%s", conn_id, client_str, msg_type, data)

@@ -87,7 +87,11 @@ class TestFunASRLogging(unittest.TestCase):
         """启动临时 WebSocket 服务，验证连接、收音、识别全流程的日志输出与字段记录"""
         async def run_flow():
             mock_recognizer = MagicMock()
-            mock_recognizer.transcribe.return_value = "明天天气怎么样"
+            mock_recognizer.transcribe.return_value = (
+                "明天天气怎么样",
+                ["明", "天", "天", "气", "怎", "么", "样"],
+                [0.12, 0.24, 0.36, 0.48, 0.60, 0.72, 0.84],
+            )
 
             args_mock = MagicMock()
             args_mock.save_wav = False
@@ -142,6 +146,8 @@ class TestFunASRLogging(unittest.TestCase):
                 resp_str = await asyncio.wait_for(ws.recv(), timeout=5.0)
                 resp = json.loads(resp_str)
                 self.assertEqual(resp.get("text"), "明天天气怎么样")
+                self.assertEqual(resp.get("tokens"), ["明", "天", "天", "气", "怎", "么", "样"])
+                self.assertEqual(resp.get("timestamps"), [0.12, 0.24, 0.36, 0.48, 0.60, 0.72, 0.84])
                 self.assertTrue(resp.get("is_final"))
                 self.assertIn("req_id", resp)
                 self.assertEqual(resp.get("req_id"), "sample-wav-01")
